@@ -1,0 +1,8 @@
+.git
+.env
+data_raw
+__pycache__
+*.pyc
+*.parquet
+.pytest_cache
+ 

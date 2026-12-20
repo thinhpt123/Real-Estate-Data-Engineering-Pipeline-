@@ -1,0 +1,138 @@
+networks:
+  cv1_network:
+    driver: bridge
+
+services:
+  # ============================================================
+  # PostgreSQL 16 (land_price_db + airflow_metadata)
+  # ============================================================
+  postgres_cv1:
+    image: postgres:16-alpine
+    container_name: postgres_db_cv1
+    ports:
+      - "127.0.0.1:5432:5432"        # nếu 5432 bị chiếm: "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      AIRFLOW_DB: ${AIRFLOW_DB:-airflow_metadata}   # script initdb đọc biến này
+    volumes:
+      - postgres_cv1_data:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - cv1_network
+
+  # ============================================================
+  # MinIO (S3-compatible)
+  # Bỏ healthcheck `mc ready` vì image cộng đồng có thể không có `mc`,
+  # khiến Airflow chờ mãi. Code đã tự retry khi tạo bucket (ensure_bucket).
+  # ============================================================
+  minio-cv1:
+    image: coollabsio/minio:latest   # nên pin tag cụ thể khi đã chạy ổn
+    container_name: minio_s3_cv1
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_cv1_data:/data
+    restart: unless-stopped
+    networks:
+      - cv1_network
+
+  # ============================================================
+  # dbt: tạm comment (đã sửa tên service minio-cv1 cho khi bỏ comment)
+  # ============================================================
+  # dbt_cv1:
+  #   build:
+  #     context: ./dbt_project
+  #     dockerfile: Dockerfile.dbt
+  #   image: local_dbt_postgres_cv1
+  #   container_name: dbt_container_cv1
+  #   environment:
+  #     POSTGRES_USER: ${POSTGRES_USER}
+  #     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  #     POSTGRES_DB: ${POSTGRES_DB}
+  #     POSTGRES_HOST: postgres_cv1
+  #     POSTGRES_PORT: 5432
+  #     MINIO_ENDPOINT: minio-cv1:9000
+  #     MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+  #     MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+  #   volumes:
+  #     - ./dbt_project:/dbt_project
+  #     - ./src:/src:ro
+  #     - dbt_target_cv1:/dbt_project/target
+  #   working_dir: /dbt_project
+  #   command: sleep infinity
+  #   depends_on:
+  #     postgres_cv1:
+  #       condition: service_healthy
+  #     minio-cv1:
+  #       condition: service_started
+  #   restart: unless-stopped
+  #   networks:
+  #     - cv1_network
+
+  # ============================================================
+  # Airflow
+  # ============================================================
+  airflow_cv1:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    image: airflow_cv1_image
+    container_name: airflow_container_cv1
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_cv1:5432/${AIRFLOW_DB:-airflow_metadata}
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+
+      # ---- Biến dùng trong DAG ----
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_HOST: postgres_cv1
+      POSTGRES_PORT: 5432
+      MINIO_ENDPOINT: minio-cv1:9000     # giữ dấu gạch NGANG (botocore từ chối dấu gạch dưới)
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src:ro
+      - ./dbt_project:/dbt_project:ro
+      - airflow_logs_cv1:/opt/airflow/logs
+      - ./data_raw:/opt/airflow/data_raw:ro
+    # Chạy tuần tự: migrate xong -> tạo user -> scheduler (nền) -> webserver (tiến trình chính)
+    command: >
+      bash -c "airflow db migrate &&
+      (airflow users create --username admin --firstname admin --lastname admin
+      --role Admin --email admin@example.com --password admin || true) &&
+      (airflow scheduler &) &&
+      exec airflow webserver"
+    depends_on:
+      postgres_cv1:
+        condition: service_healthy
+      minio-cv1:
+        condition: service_started
+    restart: on-failure:3
+    networks:
+      - cv1_network
+
+volumes:
+  postgres_cv1_data:
+  minio_cv1_data:
+  dbt_target_cv1:
+  airflow_logs_cv1:
